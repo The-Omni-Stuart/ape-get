@@ -47,8 +47,8 @@ find it. The downloaded file can then be deleted.
 ape-get update ape-get
 ```
 
-`setup` shows its plan and asks once — `--dry-run` plans without changing
-anything, `-y` answers for you. `ape-get update ape-get` keeps the installed copy
+`setup` shows its plan and asks once — `--dry-run` writes no copy and touches
+no profile, `-y` answers for you. `ape-get update ape-get` keeps the installed copy
 current from then on, like any release ape-get manages; a copy you placed there
 yourself is left alone, and ape-get running from a download says so and points at
 `setup`.
@@ -90,46 +90,57 @@ Example repositories:
 
 ### Prerequisites
 
-- CMake 3.21+
-- The pinned cosmocc toolchain (URL and SHA-256 in `toolchain/PIN`)
+- CMake 3.21+, Python 3.9+, and an unpacker: `unzip` or `bsdtar`
+- Linux: `ar` and `ranlib` in `/usr/bin` — `toolchain/cosmo.cmake` pins that exact path
+- macOS: Apple's Command Line Tools
 
-### Building on macOS
+Packaging additionally needs `xz`; the test gates `xdelta3`, `bash`, `gpg` and a free `127.0.0.1:18081`. The floors: CMake 3.21 for the C17 dialect, Python 3.9. Windows as a build host is not supported yet.
 
-Install Apple's Command Line Tools, CMake 3.21+, Python 3, and `xz`, then run:
-
-```bash
-bash bin/build-macos.sh
-./build/ape-get help
-```
-
-The helper downloads and verifies the pinned toolchain into `build/deps`,
-builds both architectures, packages the three APEs and their `.xz` twins,
-and writes a shell entry point at `build/ape-get`. The per-architecture
-`build/<arch>/ape-get` files are intermediate ELF executables; run the
-packaged entry point on macOS. The Apple Silicon loader requires the
-Command Line Tools on its first run.
-
-Run native Apple Silicon checks with:
+To see what a host is missing:
 
 ```bash
-ctest --test-dir build/aarch64 --output-on-failure
+for t in cmake python3 unzip /usr/bin/ar /usr/bin/ranlib xz xdelta3 bash gpg; do
+  command -v "$t" >/dev/null 2>&1 || echo "missing: $t"
+done
 ```
 
-On an Intel Mac use `build/x86_64` instead.
+#### The toolchain
 
-### Building the application
+The compiler is `cosmocc`, from [Cosmopolitan](https://github.com/jart/cosmopolitan). The downloaded archive is cached in `~/.cache/apeget`.
 
-To build the project:
+### Building
 
 ```bash
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=toolchain/cosmo.cmake
-cmake --build build
+bash bin/build.sh
+./build/ape-get.com help
 ```
 
-This produces `build/ape-get`, the per-architecture executable used by
-packaging. On macOS, use the helper above to run the packaged APE.
+This installs the pinned toolchain if it is missing, builds both
+architectures, packages the three APEs and their `.xz` twins.
 
-To package the portable binaries:
+`build/SHA256SUMS.txt` lists every artefact with paths relative to the repo
+root, so verify it from there: `sha256sum -c build/SHA256SUMS.txt`
+(`shasum -a 256 -c` on macOS).
+
+| Option                  | Effect                                                        |
+| ----------------------- | ------------------------------------------------------------- |
+| `--arch x86_64\|aarch64` | build one architecture only; packaging needs both              |
+| `--test`                | then run `ctest` per architecture, and the scenario suite      |
+| `--deps-only`           | install the toolchain and stop                                 |
+| `--out <dir>`           | where the APEs land (default `build`)                          |
+| `--version <ver>`       | version baked into the self manifest (default `2.0.0`)         |
+| `--dry-run`             | print the plan, change nothing                                 |
+
+### Building from sources
+
+To build one architecture:
+
+```bash
+cmake -B build/x86_64 -DCMAKE_TOOLCHAIN_FILE=toolchain/cosmo.cmake -DAPEGET_ARCH=x86_64
+cmake --build build/x86_64
+```
+
+This produces `build/x86_64/ape-get`, a per-architecture ELF. The full sequence `bin/build.sh` runs:
 
 ```bash
 for a in x86_64 aarch64; do
@@ -147,17 +158,13 @@ This produces three portable binaries:
 | `ape-get-x86_64.com` | everywhere x86 (in theory) | < 1 MB |
 | `ape-get-aarch64.com` | everywhere arm (in theory) | < 1 MB |
 
-The macOS helper packages the same APEs used on Linux and Windows.
-Supported package kinds still apply: a repository's macOS `.tar.xz` asset
-is not a single-file `.xz` transport and cannot currently be installed.
-
-Packagers can build with `-DAPEGET_SELF=OFF`: self-registration and self-update are compiled out entirely, leaving the package manager in charge of upgrades.
-
 To remove the generated files:
 
 ```bash
 rm -rf build
 ```
+
+Neither the toolchain nor its cached archive lives under `build/`.
 
 ### Running the application
 
@@ -174,13 +181,8 @@ Example:
 ### Running the tests
 
 ```bash
-python3 src/test/scenarios/run.py --bin ./build/ape-get
+ctest --test-dir build/x86_64 --output-on-failure
+python3 src/test/scenarios/run.py --bin ./build/x86_64/ape-get
 ```
 
-### Documentation
-
-To see usage instructions:
-
-```bash
-ape-get help
-```
+`bash bin/build.sh --test` runs both gates after building.

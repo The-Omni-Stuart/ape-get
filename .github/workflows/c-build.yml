@@ -53,32 +53,27 @@ jobs:
           mkdir -p "$COSMO_DIR"
           unzip -q /tmp/cosmocc.zip -d "$COSMO_DIR"
           test -x "$COSMO_DIR/bin/apelink"
+          # bin/build.sh re-checks this stamp before trusting a cached tree,
+          # so a cache hit without it would re-download the toolchain
+          printf '%s\n' "$sha" > "$COSMO_DIR/.apeget-pin"
 
-      - name: Configure
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/cosmo.cmake" \
-            -DCOSMO_DIR="$COSMO_DIR"
-
-      - name: Build
-        run: cmake --build build -j"$(nproc)"
-
-      - name: Static checks + help smoke (ctest)
+      - name: xdelta3 for the delta round-trip gate
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xdelta3   # delta round-trip helper
-          ctest --test-dir build --output-on-failure
+
+      # The one build path, exercised here so the helper cannot rot: it covers
+      # ctest and the scenario suite too.
+      - name: Build and test (bin/build.sh)
+        run: bash bin/build.sh --arch x86_64 --test
 
       # probe-skip fans out to the live built-ins; the runner has egress,
       # and the rate-limited 403 shape is pinned by a .flaky golden.
-      - name: Scenario suite
-        run: python3 src/test/scenarios/run.py --bin ./build/ape-get
-
       - name: Build artefact
         uses: actions/upload-artifact@v4
         with:
           name: ape-get-linux-x64
-          path: build/ape-get
+          path: build/x86_64/ape-get
           if-no-files-found: error
           compression-level: 0
 
@@ -110,6 +105,7 @@ jobs:
           echo "$sha  /tmp/cosmocc.zip" | sha256sum -c -
           mkdir -p "$COSMO_DIR"
           unzip -q /tmp/cosmocc.zip -d "$COSMO_DIR"
+          printf '%s\n' "$sha" > "$COSMO_DIR/.apeget-pin"
 
       # fat APE = apelink of the two per-arch ELFs; both cross-compiled
       # from linux by the bundled drivers. package.sh re-checks magic, the
@@ -124,7 +120,9 @@ jobs:
           # the "Name artefacts" step derives filenames from
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Build per-arch ELFs
+      # Both architectures, then package.sh: APE magic, the fat/single size
+      # gates and the transport twins all have to hold or the job fails.
+      - name: Build and package (bin/build.sh)
         env:
           RELVER: ${{ steps.relver.outputs.version }}
         run: |
@@ -134,16 +132,8 @@ jobs:
           # scenario goldens pin (dev identity stays honest: the packaged
           # binary is never what a tag publishes without the assert below)
           vargs=()
-          if [ -n "${RELVER:-}" ]; then vargs+=(-DAPEGET_VERSION="$RELVER"); fi
-          for a in x86_64 aarch64; do
-            cmake -S . -B "build/$a" \
-              -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/toolchain/cosmo.cmake" \
-              -DCOSMO_DIR="$COSMO_DIR" -DAPEGET_ARCH="$a" "${vargs[@]}"
-            cmake --build "build/$a" -j"$(nproc)"
-          done
-
-      - name: Package + gates
-        run: bash bin/package.sh build/x86_64 build/aarch64 dist
+          if [ -n "${RELVER:-}" ]; then vargs+=(--version "$RELVER"); fi
+          bash bin/build.sh --out dist "${vargs[@]}"
 
       # A tag whose built binary reports a different version must not
       # publish: the about line is the compiled self identity (and the
