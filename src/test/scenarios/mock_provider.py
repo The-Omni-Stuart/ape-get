@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """Localhost HTTPS mock provider for CLI scenarios.
 
-Serves canned GitHub/Gitea/GitLab JSON from a fixture tree on the pinned
-port 127.0.0.1:18081 with the fixed certificate in scenarios/tls/.
+Serves canned GitHub/Gitea/GitLab JSON from a fixture tree on a private
+loopback port with the fixed certificate in scenarios/tls/.
 A GET /some/path serves <fixtures>/some/path.json; anything else is the
 GitHub-shaped 404. Started by run.py for scenarios tagged mock=1.
 
-  mock_provider.py <fixtures-dir> [--ready-file path]
+  mock_provider.py <fixtures-dir> --ready-file PATH --mode MODE
 """
+import argparse
 import http.server
 import json
-import os
+import socket
+import socketserver
 import ssl
-import sys
-import threading
 import urllib.parse
 from pathlib import Path
 
-HOST, PORT = "127.0.0.1", 18081
 TLS = Path(__file__).resolve().parent / "tls"
-FIXTURES = Path(sys.argv[1]).resolve()
+FIXTURE_ADDRESS = b"127.0.0.1:18081"
+BUILT_INS = {"codeberg.org", "api.github.com", "gitlab.com"}
+
 
 # Synthetic streaming routes (download-group scenarios): the bytes are
 # generated, so multi-MB bodies cost the repo nothing.
@@ -35,6 +36,11 @@ def stream_bytes(n):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
+        # Built-in misses are independent of any colliding custom API route.
+        if self.headers.get("Host", "").split(":", 1)[0] in BUILT_INS:
+            self._not_found()
+            return
+        fixtures = self.server.fixtures
         path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
         if path == "/stream/big":
             self._serve_chunked(stream_bytes(STREAM_TOTAL))
@@ -55,8 +61,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             401, "application/json")
                 return
             rest = path[len("/redir/authenticated/"):]
-            cand = (FIXTURES / rest).resolve()
-            if str(cand).startswith(str(FIXTURES)) and cand.is_file():
+            cand = (fixtures / rest).resolve()
+            if str(cand).startswith(str(fixtures)) and cand.is_file():
                 self._serve(cand.read_bytes(), 200,
                             "application/octet-stream")
             else:
@@ -74,6 +80,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "browser_download_url":
                                         "https://127.0.0.1:18081/assets/"
                                         "tool-1.0.0.AppImage"}]}]).encode()
+            body = self._fixture_urls(body)
             self.protocol_version = "HTTP/1.1"
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -83,18 +90,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         body, code = None, 404
-        base = FIXTURES / path.lstrip("/")
+        base = fixtures / path.lstrip("/")
         # raw assets: an exact fixture file (e.g. a fake .AppImage) is
         # served byte-for-byte; API paths fall back to <path>.json
         for cand, ctype in (
             (base, "application/octet-stream"),
-            (FIXTURES / (path.lstrip("/") + ".json"), "application/json"),
+            (fixtures / (path.lstrip("/") + ".json"), "application/json"),
             (base.with_suffix(".json"), "application/json"),
         ):
-            if cand.is_file() and str(cand.resolve()).startswith(str(FIXTURES)):
+            if cand.is_file() and str(cand.resolve()).startswith(str(fixtures)):
                 body, code = cand.read_bytes(), 200
+                if ctype == "application/json":
+                    body = self._fixture_urls(body)
                 self._serve(body, code, ctype)
                 return
+        self._not_found()
+
+    def _fixture_urls(self, body):
+        return body.replace(FIXTURE_ADDRESS, f"127.0.0.1:{self.server.server_port}".encode())
+
+    def _not_found(self):
         self._serve(json.dumps({"message": "Not Found"}).encode(), 404,
                     "application/json")
 
@@ -134,20 +149,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class FixtureConnection(socketserver.BaseRequestHandler):
+    def handle(self):
+        # On fan-out tests only, speak CONNECT and then TLS on the same socket.
+        # Every response is synthetic; this handler never opens an upstream socket.
+        self.request.settimeout(10)
+        try:
+            if self.server.mode != "1" and self.request.recv(1, socket.MSG_PEEK) == b"C":
+                if not self._connect():
+                    return
+            with self.server.tls.wrap_socket(self.request, server_side=True) as conn:
+                Handler(conn, self.client_address, self.server)
+        except (ssl.SSLError, ConnectionError, TimeoutError):
+            pass  # Some fixture cases deliberately abort connections.
+
+    def _connect(self):
+        with self.request.makefile("rb", buffering=0) as request:
+            line = request.readline(4096).split()
+            if len(line) != 3 or line[0] != b"CONNECT":
+                return False
+            for _ in range(16):
+                if request.readline(4096) == b"\r\n":
+                    break
+            else:
+                return False
+        authority = line[1].decode("ascii")
+        allowed = {f"127.0.0.1:{self.server.server_port}"}
+        if self.server.mode == "fanout-empty":
+            allowed.update(f"{host}:443" for host in BUILT_INS)
+        status = b"200 Connection Established" if authority in allowed else b"502 Bad Gateway"
+        self.request.sendall(b"HTTP/1.1 " + status + b"\r\n\r\n")
+        return authority in allowed
+
+
 def main():
-    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("fixtures", type=Path)
+    parser.add_argument("--ready-file", type=Path, required=True)
+    parser.add_argument("--mode", choices=("1", "fanout-error", "fanout-empty"), required=True)
+    args = parser.parse_args()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(TLS / "cert.pem", TLS / "key.pem")
-    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-    if len(sys.argv) > 2 and sys.argv[2] == "--ready-file":
-        Path(sys.argv[3]).write_text("ready")
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        threading.Event().wait()
-    except KeyboardInterrupt:
-        pass
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureConnection) as srv:
+        srv.tls, srv.fixtures, srv.mode = ctx, args.fixtures.resolve(), args.mode
+        ready = args.ready_file.with_suffix(".tmp")
+        ready.write_text(str(srv.server_port))
+        ready.replace(args.ready_file)
+        srv.serve_forever()
 
 
 if __name__ == "__main__":
-    os.chdir("/")
     main()

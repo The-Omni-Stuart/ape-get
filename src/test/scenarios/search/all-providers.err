@@ -1,5 +1,5 @@
 Searching 5 provider(s)...
-Warning: codeberg: certificate authority not trusted
-Warning: github: certificate authority not trusted
-Warning: gitlab: certificate authority not trusted
+Warning: codeberg: proxy CONNECT to codeberg.org:443 failed
+Warning: github: proxy CONNECT to api.github.com:443 failed
+Warning: gitlab: proxy CONNECT to gitlab.com:443 failed
 Use provider:owner/repo to install one of them.

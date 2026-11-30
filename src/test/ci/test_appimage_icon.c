@@ -10,6 +10,7 @@
 // canned tree instead of running the assertions, into the cwd it was given —
 // which is also how the scratch directory is proven to be honoured.
 // APEGET_ICON_STUB picks the tree, APEGET_ICON_RC the exit code.
+#include <cosmo.h>
 #include "pipeline/internal.h"
 
 #include "fs.h"
@@ -297,6 +298,10 @@ static void entry_case(const char *root, const char *label, const char *stub,
 
 int main(void)
 {
+    if (!IsLinux()) {
+        puts("Skipping AppImage execution: requires Linux");
+        return 77;
+    }
     if (getenv("APEGET_ICON_STUB") != NULL) return as_appimage();
 
     char tmpl[] = "/tmp/apeget-icon-XXXXXX";

@@ -2,6 +2,7 @@
 // the TLS seam, so a response that merely DECLARES more than max_bytes
 // must be refused with the destination untouched and no leaked FILE*
 // (the http.h false => absent-or-untouched promise).
+#include <cosmo.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -67,7 +68,7 @@ void __wrap_tls_close(tls_conn *c)
 
 static int count_fds(void)
 {
-    DIR *d = opendir("/proc/self/fd");
+    DIR *d = opendir(IsXnu() ? "/dev/fd" : "/proc/self/fd");
     if (d == NULL) return -1;
     int n = 0;
     struct dirent *de;
@@ -78,13 +79,14 @@ static int count_fds(void)
 
 int main(void)
 {
-    const char dest[] = "/tmp/ape-get-cap-probe-dest";
+    char dest[] = "/tmp/ape-get-cap-probe-XXXXXX";
     const char keep[] = "PRE-EXISTING CONTENT THAT MUST SURVIVE";
     int fd0 = count_fds();
     CHECK(fd0 >= 0);
 
-    int fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = mkstemp(dest);
     CHECK(fd >= 0);
+    if (fd < 0) return 1;
     CHECK(write(fd, keep, sizeof keep) == (ssize_t)sizeof keep);
     close(fd);
 

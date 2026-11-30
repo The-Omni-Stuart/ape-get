@@ -125,13 +125,29 @@ target_link_libraries(ape-get PRIVATE -Wl,--start-group ${APESRC_LIBS} -Wl,--end
 enable_testing()
 find_program(PYTHON3 python3 REQUIRED)
 
+# Apple Silicon needs a native loader. Compile it once for the launchers,
+# independently of the HOME/TMPDIR and compiler access of individual tests.
+if(CMAKE_HOST_APPLE AND APEGET_ARCH STREQUAL "aarch64")
+  set(APEGET_ARM_LOADER "${CMAKE_CURRENT_BINARY_DIR}/run/ape-loader")
+  set(APEGET_ARM_LOADER_SOURCE "${COSMO_DIR}/bin/ape-m1.c")
+  add_custom_command(OUTPUT "${APEGET_ARM_LOADER}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/run"
+    COMMAND /usr/bin/cc -arch arm64 -w -O -o "${APEGET_ARM_LOADER}" "${APEGET_ARM_LOADER_SOURCE}"
+    DEPENDS "${APEGET_ARM_LOADER_SOURCE}"
+    VERBATIM)
+  add_custom_target(ape_loader DEPENDS "${APEGET_ARM_LOADER}")
+endif()
+
 # A cross-compiled ELF is not directly executable by macOS. Package native
 # test targets just like the product, and use an explicit shell entry point.
 function(apeget_test_entry target result)
   if(CMAKE_HOST_APPLE)
     set(loader_source)
-    if(APEGET_ARCH STREQUAL "aarch64")
-      set(loader_source -M "${COSMO_DIR}/bin/ape-m1.c")
+    set(loader /bin/sh)
+    if(DEFINED APEGET_ARM_LOADER)
+      set(loader_source -M "${APEGET_ARM_LOADER_SOURCE}")
+      set(loader "${APEGET_ARM_LOADER}")
+      add_dependencies(${target} ape_loader)
     endif()
     add_custom_command(TARGET ${target} POST_BUILD
       COMMAND /bin/sh "${COSMO_DIR}/bin/apelink" -s -V -1
@@ -141,7 +157,7 @@ function(apeget_test_entry target result)
       VERBATIM)
     set(entry "${CMAKE_CURRENT_BINARY_DIR}/run/${target}")
     file(GENERATE OUTPUT "${entry}"
-      CONTENT "#!/bin/sh\nexec /bin/sh \"$<TARGET_FILE:${target}>.com\" \"$@\"\n"
+      CONTENT "#!/bin/sh\nexec \"${loader}\" \"$<TARGET_FILE:${target}>.com\" \"$@\"\n"
       FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
     set(${result} "${entry}" PARENT_SCOPE)
   else()
@@ -300,7 +316,7 @@ add_executable(test_appimage_icon ${CMAKE_SOURCE_DIR}/src/test/ci/test_appimage_
 target_link_libraries(test_appimage_icon PRIVATE m_pipeline m_ui m_path m_fs)
 apeget_test_entry(test_appimage_icon APPIMAGE_ICON_TEST_EXE)
 add_test(NAME appimage_icon COMMAND "${APPIMAGE_ICON_TEST_EXE}")
-set_tests_properties(appimage_icon PROPERTIES TIMEOUT 120)
+set_tests_properties(appimage_icon PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 add_executable(test_source_lookup ${CMAKE_SOURCE_DIR}/src/test/ci/test_source_lookup.c)
 target_link_libraries(test_source_lookup PRIVATE m_pipeline m_ui m_path)

@@ -20,6 +20,16 @@
                 "id": 17833,
                 "name": "tool-1.0.0-x86-64.ape",
                 "browser_download_url": "https://127.0.0.1:18081/assets/tool-1.0.0-x86-64.ape"
+            },
+            {
+                "id": 17834,
+                "name": "tool-1.0.0-aarch64.ape",
+                "browser_download_url": "https://127.0.0.1:18081/assets/tool-1.0.0-aarch64.ape"
+            },
+            {
+                "id": 17835,
+                "name": "tool-1.0.0-arm64.ape",
+                "browser_download_url": "https://127.0.0.1:18081/assets/tool-1.0.0-arm64.ape"
             }
         ]
     }

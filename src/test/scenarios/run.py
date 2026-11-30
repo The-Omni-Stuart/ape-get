@@ -8,8 +8,11 @@ compares normalised output with reviewed expected files.
   <group>/<name>.code   expected exit code
   (optional) file=<path> lines snapshot home-relative paths after the run
   into <name>.files, modes included
-  (optional) <name>.out.flaky / <name>.err.flaky are accepted matches for
-  output the host's network decides (e.g. rate-limited lookups)
+  mock=1 serves fixture APIs on a private loopback port. mock=fanout-error
+  and mock=fanout-empty also handle built-in provider requests locally.
+  {platform}, {profile}, {arch}, and {arch_alt} in expected files refer to
+  the expected native platform. {profile} also works in setup filenames
+  and file= paths. The suite needs GPG on PATH before resetting fixture PATHs.
 
 Expected files are written by --update from reviewed output, never
 hand-typed. Normalization maps volatile paths, ids and host facts to
@@ -19,17 +22,49 @@ hand-typed. Normalization maps volatile paths, ids and host facts to
 """
 import argparse
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCEN = Path(__file__).resolve().parent
-PASS = FAIL = 0
+MOCK_ADDRESS = "127.0.0.1:18081"  # stable address in reviewed fixtures
 
 
-def normalize(text: str, state: str, install: str, home: str = "") -> str:
+def native_parameters():
+    system = platform.system()
+    machine = platform.machine().lower()
+    arch, alt = {
+        "amd64": ("x86_64", "x86-64"), "x86_64": ("x86_64", "x86-64"),
+        "arm64": ("aarch64", "arm64"), "aarch64": ("aarch64", "arm64"),
+    }[machine]
+    return {"platform": f"{system} {arch}",
+            "profile": ".zshrc" if system == "Darwin" else ".profile",
+            "arch": arch, "arch_alt": alt}
+
+
+def expand(text, values):
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+def write_expected(path, actual, parameters):
+    # Keep explicit template tokens when refreshing a native golden.
+    previous = path.read_text() if path.exists() else ""
+    for key, value in parameters.items():
+        token = "{" + key + "}"
+        if token in previous:
+            actual = actual.replace(value, token)
+    path.write_text(actual)
+
+
+def normalize(text: str, state: str, install: str, home: str = "",
+              mock_address: str = MOCK_ADDRESS) -> str:
     t = text.replace(state, "<STATE_ROOT>").replace(install, "<INSTALL_ROOT>")
     if home:
         t = t.replace(home, "<HOME>")
@@ -60,6 +95,7 @@ def normalize(text: str, state: str, install: str, home: str = "") -> str:
     t = re.sub(r"Tor status: .*", "Tor status: <TOR>", t)
     t = re.sub(r"Reticulum status: .*", "Reticulum status: <RETICULUM>", t)
     t = re.sub(r'"available":(?:true|false)', '"available":<TOOL_AVAILABLE>', t)
+    t = t.replace(mock_address, MOCK_ADDRESS)
     t = t.replace("ape-get.com", "<ENTRYPOINT>")
     return t
 
@@ -88,7 +124,7 @@ def load(path: Path):
     return env
 
 
-def dump_files(home: str, rels, state: str, install: str) -> str:
+def dump_files(home: str, rels, state: str, install: str, mock_address: str) -> str:
     """Post-run snapshot of listed paths (relative to the fake home) for
     the .files fixtures; absent paths are pinned as such so deletions
     (e.g. --no-desktop) are observable. An entry containing * is a glob
@@ -108,23 +144,23 @@ def dump_files(home: str, rels, state: str, install: str) -> str:
             p = Path(one) if one.startswith("/") else Path(home) / one
             # glob names may carry random generation dirs (backups/) —
             # mask the header exactly like bodies so the golden stays stable
-            head = normalize(one, state, install, home) if "*" in rel else one
+            head = normalize(one, state, install, home, mock_address) if "*" in rel else one
             if p.is_file():
                 mode = st.S_IMODE(p.stat().st_mode)
                 body = normalize(p.read_text(errors="replace"),
-                                 state, install, home)
+                                 state, install, home, mock_address)
                 out.append(f"--- {head} ({mode:04o}) ---\n{body}")
             elif p.is_symlink():
                 # for links that don't resolve to a file, pin the target itself
                 import os as _os
-                tgt = normalize(_os.readlink(p), state, install, home)
+                tgt = normalize(_os.readlink(p), state, install, home, mock_address)
                 out.append(f"--- {head} (symlink) ---\n{tgt}\n")
             else:
                 out.append(f"--- {head} (absent) ---\n")
     return "".join(out)
 
 
-def seed(home: str, case_dir: Path, name: str):
+def seed(home: str, case_dir: Path, name: str, parameters, mock_address: str):
     """Copy the scenario's setup/ tree into the fake home, expanding
     {home}. Fixtures are inputs, so hand-writing them is
     fine — the binary's behaviour against them is what the check pins.
@@ -137,12 +173,10 @@ def seed(home: str, case_dir: Path, name: str):
     directory becomes 0700 (gpg demands that).
     """
     setup = case_dir / f"{name}.setup"
-    if not setup.is_dir():
-        return
     import re as _re
     pending = []   # (target Path, mode) applied after the copy pass
     for f in sorted(p for p in setup.rglob("*") if p.is_file()):
-        rel = f.relative_to(setup)
+        rel = Path(expand(str(f.relative_to(setup)), parameters))
         m = _re.match(r"^(.*)\.mode([0-7]{3})$", f.name)
         if m:
             stem = m.group(1)
@@ -158,7 +192,8 @@ def seed(home: str, case_dir: Path, name: str):
             rel = rel.with_name(f.name[:-len(".exec")])
         dst = Path(home) / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        text = f.read_text().replace("{home}", home)
+        text = (expand(f.read_text(), parameters | {"home": home})
+                .replace(MOCK_ADDRESS, mock_address))
         import base64 as _b64
         if text.startswith("{symlink:"):
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -176,86 +211,83 @@ def seed(home: str, case_dir: Path, name: str):
         p.chmod(mode)
 
 
-def start_mock(fixture_dir: Path):
-    """Boot the HTTPS mock provider on the pinned port and wait for it."""
-    import socket
-    import time
-    fixture_dir.mkdir(exist_ok=True)
-    p = subprocess.Popen([sys.executable, str(SCEN / "mock_provider.py"),
-                          str(fixture_dir)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            with socket.create_connection(("127.0.0.1", 18081), timeout=0.2):
-                return p
-        except OSError:
-            time.sleep(0.05)
-    p.terminate()
-    raise RuntimeError("mock provider did not come up")
+def start_mock(fixture_dir: Path, ready: Path, mode: str):
+    """Boot a private HTTPS fixture and read the port it bound."""
+    with ready.with_suffix(".log").open("w+") as log:
+        p = subprocess.Popen([sys.executable, str(SCEN / "mock_provider.py"),
+                              str(fixture_dir), "--ready-file", str(ready),
+                              "--mode", mode], stdout=log, stderr=log)
+        until = time.monotonic() + 10
+        while time.monotonic() < until and p.poll() is None:
+            if ready.exists():
+                return p, f"127.0.0.1:{int(ready.read_text())}"
+            time.sleep(0.02)
+        p.terminate()
+        p.wait(timeout=5)
+        log.seek(0)
+        raise RuntimeError(f"mock provider did not come up: {log.read()}")
 
 
-def run_case(case_dir: Path, name: str, cmd, update: bool) -> bool:
+def run_case(case_dir: Path, name: str, cmd, update: bool, parameters, gpg: str) -> bool:
     spec = load(case_dir / f"{name}.env")
-    # fake home on the shared disk (host and distrobox share statvfs),
-    # so free-space warnings stay stable; values normalise anyway.
-    tdp = Path(tempfile.gettempdir()) / "ape-get-scen"
-    tdp.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="grm-scen-", dir=str(tdp)) as td:
+    # GPG uses Unix sockets under the fixture keyring. The whole home path
+    # must stay short, including on macOS with its long default TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="ag-", dir="/tmp" if os.name == "posix" else None) as td:
         home = str(Path(td).resolve())
-        # state root is the XDG data dir; install root comes from config
-        # (fixtures point it at <home>/.local/bin).
         state = home + "/.local/share/github-release-manager"
         install = home + "/.local/bin"
-        seed(home, case_dir, name)
-        env = dict(os.environ)
-        env.update({"HOME": home, "USERPROFILE": home,
-                    "TZ": "UTC", "TERM": "dumb", "NO_COLOUR": "1"})
-        # self-integration stays off for every scenario run; self
-        # scenarios opt back in.
-        env["APEGET_NO_SELF"] = "1"
-        # Desktop-entry lookups follow XDG_DATA_HOME; pin it out unless a
-        # scenario sets it explicitly.
-        env.pop("XDG_CONFIG_HOME", None)
-        env.pop("XDG_DATA_HOME", None)
-        env.update({k: v.replace("{home}", home)
-                    for k, v in spec["env"].items()})
-        full = list(cmd)
-        argv = [a.replace("{home}", home) for a in spec["argv"]]
+        tools = Path(home, ".test-tools")
+        tools.mkdir()
+        (tools / "gpg").symlink_to(gpg)
         mock = None
-        if spec.get("mock"):
-            mock = start_mock(case_dir / f"{name}.mock")
-            env["APEGET_CA_BUNDLE"] = str(SCEN / "tls" / "cert.pem")
+        mock_address = MOCK_ADDRESS
         try:
-            r = subprocess.run(full + argv, input=spec["stdin"],
-                               capture_output=True, text=True, env=env, timeout=60)
+            if spec.get("mock"):
+                mock, mock_address = start_mock(case_dir / f"{name}.mock",
+                                                Path(home, ".mock-ready"), spec["mock"])
+            seed(home, case_dir, name, parameters, mock_address)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("APEGET_")}
+            env.update({"HOME": home, "USERPROFILE": home, "LC_ALL": "C",
+                        "TZ": "UTC", "TERM": "dumb", "NO_COLOUR": "1",
+                        "PATH": "/usr/bin:/bin", "APEGET_NO_SELF": "1"})
+            # Keep config and signing state within the fixture home.
+            for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "GNUPGHOME", "GPG_AGENT_INFO"):
+                env.pop(key, None)
+
+            def fixture_value(value):
+                return expand(value, parameters | {"home": home}).replace(MOCK_ADDRESS, mock_address)
+
+            env.update({key: fixture_value(value) for key, value in spec["env"].items()})
+            # Intentional fixture stubs in bin/ take precedence over real GPG.
+            env["PATH"] += os.pathsep + str(tools)
+            if mock:
+                env["APEGET_CA_BUNDLE"] = str(SCEN / "tls" / "cert.pem")
+            argv = [fixture_value(arg) for arg in spec["argv"]]
+            r = subprocess.run(cmd + argv, input=spec["stdin"], capture_output=True,
+                               encoding="utf-8", env=env, timeout=60)
         finally:
             if mock:
                 mock.terminate()
                 mock.wait(timeout=10)
-        out = normalize(r.stdout, state, install, home)
-        err = normalize(r.stderr, state, install, home)
+        out = normalize(r.stdout, state, install, home, mock_address)
+        err = normalize(r.stderr, state, install, home, mock_address)
         e_out, e_err, e_code = (".out", ".err", ".code")
-        files_key = [f.replace("{home}", home)
+        files_key = [fixture_value(f)
                      for f in spec.get("file", [])]
         if update:
             if files_key:
-                (case_dir / f"{name}.files").write_text(
-                    dump_files(home, files_key, state, install))
-            (case_dir / f"{name}{e_out}").write_text(out)
-            (case_dir / f"{name}{e_err}").write_text(err)
+                write_expected(case_dir / f"{name}.files",
+                               dump_files(home, files_key, state, install, mock_address), parameters)
+            write_expected(case_dir / f"{name}{e_out}", out, parameters)
+            write_expected(case_dir / f"{name}{e_err}", err, parameters)
             (case_dir / f"{name}{e_code}").write_text(str(r.returncode))
             print(f"  updated: {case_dir.name}/{name}")
             return True
         ok = True
         for fname, got in ((f"{name}{e_out}", out), (f"{name}{e_err}", err)):
             f = case_dir / fname
-            want = f.read_text() if f.exists() else ""
-            if got != want:
-                # an accepted alternate for output the host's network
-                # decides (e.g. rate-limited lookups on shared IPs)
-                alt = case_dir / f"{fname}.flaky"
-                if alt.exists() and got == alt.read_text():
-                    want = got
+            want = expand(f.read_text(), parameters) if f.exists() else ""
             if got != want:
                 ok = False
                 print(f"FAIL {case_dir.name}/{name} [{fname}]\n"
@@ -273,8 +305,9 @@ def run_case(case_dir: Path, name: str, cmd, update: bool) -> bool:
             got_log = ""
             p = Path(state) / "grm_updates.log"
             if p.exists():
-                got_log = normalize(p.read_text(), state, install)
-            if got_log != log_expected.read_text():
+                got_log = normalize(p.read_text(), state, install, home, mock_address)
+            want_log = expand(log_expected.read_text(), parameters)
+            if got_log != want_log:
                 ok = False
                 print(f"FAIL {case_dir.name}/{name} [{name}.log]\n"
                       f"--- want ---\n{log_expected.read_text()}"
@@ -283,8 +316,8 @@ def run_case(case_dir: Path, name: str, cmd, update: bool) -> bool:
         # C adds hardened keys
         if files_key:
             gf = case_dir / f"{name}.files"
-            got_files = dump_files(home, files_key, state, install)
-            want = gf.read_text() if gf.exists() else ""
+            got_files = dump_files(home, files_key, state, install, mock_address)
+            want = expand(gf.read_text(), parameters) if gf.exists() else ""
             if got_files != want:
                 ok = False
                 print(f"FAIL {case_dir.name}/{name} [.files]\n"
@@ -314,7 +347,6 @@ def git_ignored_fixtures():
 
 
 def main():
-    global PASS, FAIL
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="C binary path")
     ap.add_argument("--update", action="store_true",
@@ -322,6 +354,15 @@ def main():
     ap.add_argument("select", nargs="*", help="groups or group/case")
     a = ap.parse_args()
     cmd = [a.bin]
+    gpg = shutil.which("gpg")
+    if not gpg:
+        ap.error("GPG is required for the CLI scenarios")
+    gpg = str(Path(gpg).resolve())
+    try:
+        parameters = native_parameters()
+    except KeyError:
+        ap.error(f"unsupported host architecture: {platform.machine()}")
+    os.umask(0o022)
 
     ignored = git_ignored_fixtures()
     if ignored:
@@ -344,13 +385,11 @@ def main():
         sys.exit(f"error: no cases matched {a.select or 'the suite'} "
                  f"(groups: {' '.join(sorted({c[0].name for c in all_cases}))})")
 
-    for case_dir, name in cases:
-        if run_case(case_dir, name, cmd, a.update):
-            PASS += 1
-        else:
-            FAIL += 1
-    print(f"{PASS} passed, {FAIL} failed")
-    sys.exit(1 if FAIL else 0)
+    passed = sum(run_case(case_dir, name, cmd, a.update, parameters, gpg)
+                 for case_dir, name in cases)
+    failed = len(cases) - passed
+    print(f"{passed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

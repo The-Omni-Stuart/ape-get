@@ -1,7 +1,7 @@
 Looking for zzq-apeget/apegetzzq99 across 5 provider(s)...
-Warning: codeberg: certificate authority not trusted
-Warning: github: certificate authority not trusted
-Warning: gitlab: certificate authority not trusted
+Warning: codeberg: proxy CONNECT to codeberg.org:443 failed
+Warning: github: proxy CONNECT to api.github.com:443 failed
+Warning: gitlab: proxy CONNECT to gitlab.com:443 failed
 Multiple sources found for 'zzq-apeget/apegetzzq99':
   1: mock-a:zzq-apeget/apegetzzq99
   2: mock-b:zzq-apeget/apegetzzq99

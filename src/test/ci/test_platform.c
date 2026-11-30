@@ -12,17 +12,14 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-// The expected strings are worked examples, not a re-run of the code: this
-// binary runs on a Linux kernel and is compiled for one architecture, so
-// both are known before the call.
+// The architecture is fixed at compile time. Exercise description formatting
+// against injected kernel names so these examples run on either host.
 #if defined(__x86_64__)
 #define WANT_ARCH "x86_64"
-#define WANT_LINE "Linux x86_64"
 #elif defined(__aarch64__)
 #define WANT_ARCH "aarch64"
-#define WANT_LINE "Linux aarch64"
 #else
-#define WANT_ARCH NULL
+#define WANT_ARCH ""
 #endif
 
 // uname is the one system boundary for the description and for which system we
@@ -222,7 +219,7 @@ static void path_cases(void)
 
 int main(int argc, char **argv)
 {
-    if (WANT_ARCH == NULL) return 2;
+    if (!*WANT_ARCH) return 2;
     char buf[256];
 
     if (argc > 1 && !strcmp(argv[1], "no-kernel")) {
@@ -243,15 +240,19 @@ int main(int argc, char **argv)
         return failures != 0;
     }
 
+    fake_sysname = "Linux";
     platform_describe(buf, sizeof buf);
-    expect("kernel and arch", buf, WANT_LINE);
+    expect("Linux kernel and arch", buf, "Linux " WANT_ARCH);
+    fake_sysname = "Darwin";
+    platform_describe(buf, sizeof buf);
+    expect("Darwin kernel and arch", buf, "Darwin " WANT_ARCH);
 
     // Eight bytes hold seven characters plus the terminator, so the line
     // lands truncated and the byte past the limit is untouched.
     char padded[9];
     memset(padded, 'x', sizeof padded);
     platform_describe(padded, 8);
-    expect("cap truncates", padded, "Linux x");
+    expect("cap truncates", padded, "Darwin ");
     cases++;
     if (padded[8] != 'x') {
         fprintf(stderr, "cap overrun: wrote past the limit\n");
