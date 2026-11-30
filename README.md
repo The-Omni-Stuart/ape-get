@@ -90,11 +90,11 @@ Example repositories:
 
 ### Prerequisites
 
-- CMake 3.21+, Python 3.9+, and an unpacker: `unzip` or `bsdtar`
+- CMake 3.21+, Python 3.9+, and `unzip`
 - Linux: `ar` and `ranlib` in `/usr/bin` — `toolchain/cosmo.cmake` pins that exact path
 - macOS: Apple's Command Line Tools
 
-Packaging additionally needs `xz`; the test gates `xdelta3`, `bash`, `gpg` and a free `127.0.0.1:18081`. The floors: CMake 3.21 for the C17 dialect, Python 3.9. Windows as a build host is not supported yet.
+Packaging additionally needs `xz`; the test gates `xdelta3`, `bash` and `gpg`. The floors: CMake 3.21 for the C17 dialect, Python 3.9. Windows as a build host is not supported yet.
 
 To see what a host is missing:
 
@@ -125,7 +125,7 @@ root, so verify it from there: `sha256sum -c build/SHA256SUMS.txt`
 | Option                  | Effect                                                        |
 | ----------------------- | ------------------------------------------------------------- |
 | `--arch x86_64\|aarch64` | build one architecture only; packaging needs both              |
-| `--test`                | then run `ctest` per architecture, and the scenario suite      |
+| `--test`                | then run `ctest` and the scenario suite (host arch only)       |
 | `--deps-only`           | install the toolchain and stop                                 |
 | `--out <dir>`           | where the APEs land (default `build`)                          |
 | `--version <ver>`       | version baked into the self manifest (default `2.0.0`)         |
@@ -181,8 +181,5 @@ Example:
 ### Running the tests
 
 ```bash
-ctest --test-dir build/x86_64 --output-on-failure
-python3 src/test/scenarios/run.py --bin ./build/x86_64/ape-get
+bash bin/build.sh --test
 ```
-
-`bash bin/build.sh --test` runs both gates after building.
