@@ -21,6 +21,7 @@ hand-typed. Normalization maps volatile paths, ids and host facts to
   src/test/scenarios/run.py --bin ./build/ape-get [group [group/case ...]]
 """
 import argparse
+from contextlib import nullcontext
 import os
 import platform
 import re
@@ -28,8 +29,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+
+# Bytecode is generated data, and the fixture tree rejects ignored files.
+sys.dont_write_bytecode = True
+from mock_provider import serve_mock
 
 SCEN = Path(__file__).resolve().parent
 MOCK_ADDRESS = "127.0.0.1:18081"  # stable address in reviewed fixtures
@@ -211,23 +215,6 @@ def seed(home: str, case_dir: Path, name: str, parameters, mock_address: str):
         p.chmod(mode)
 
 
-def start_mock(fixture_dir: Path, ready: Path, mode: str):
-    """Boot a private HTTPS fixture and read the port it bound."""
-    with ready.with_suffix(".log").open("w+") as log:
-        p = subprocess.Popen([sys.executable, str(SCEN / "mock_provider.py"),
-                              str(fixture_dir), "--ready-file", str(ready),
-                              "--mode", mode], stdout=log, stderr=log)
-        until = time.monotonic() + 10
-        while time.monotonic() < until and p.poll() is None:
-            if ready.exists():
-                return p, f"127.0.0.1:{int(ready.read_text())}"
-            time.sleep(0.02)
-        p.terminate()
-        p.wait(timeout=5)
-        log.seek(0)
-        raise RuntimeError(f"mock provider did not come up: {log.read()}")
-
-
 def run_case(case_dir: Path, name: str, cmd, update: bool, parameters, gpg: str) -> bool:
     spec = load(case_dir / f"{name}.env")
     # GPG uses Unix sockets under the fixture keyring. The whole home path
@@ -239,12 +226,9 @@ def run_case(case_dir: Path, name: str, cmd, update: bool, parameters, gpg: str)
         tools = Path(home, ".test-tools")
         tools.mkdir()
         (tools / "gpg").symlink_to(gpg)
-        mock = None
-        mock_address = MOCK_ADDRESS
-        try:
-            if spec.get("mock"):
-                mock, mock_address = start_mock(case_dir / f"{name}.mock",
-                                                Path(home, ".mock-ready"), spec["mock"])
+        mock = spec.get("mock")
+        fixture = serve_mock(case_dir / f"{name}.mock", mock) if mock else nullcontext(MOCK_ADDRESS)
+        with fixture as mock_address:
             seed(home, case_dir, name, parameters, mock_address)
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith("APEGET_")}
@@ -266,10 +250,6 @@ def run_case(case_dir: Path, name: str, cmd, update: bool, parameters, gpg: str)
             argv = [fixture_value(arg) for arg in spec["argv"]]
             r = subprocess.run(cmd + argv, input=spec["stdin"], capture_output=True,
                                encoding="utf-8", env=env, timeout=60)
-        finally:
-            if mock:
-                mock.terminate()
-                mock.wait(timeout=10)
         out = normalize(r.stdout, state, install, home, mock_address)
         err = normalize(r.stderr, state, install, home, mock_address)
         e_out, e_err, e_code = (".out", ".err", ".code")

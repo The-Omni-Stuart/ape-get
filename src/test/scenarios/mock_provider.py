@@ -1,19 +1,17 @@
-#!/usr/bin/env python3
 """Localhost HTTPS mock provider for CLI scenarios.
 
 Serves canned GitHub/Gitea/GitLab JSON from a fixture tree on a private
 loopback port with the fixed certificate in scenarios/tls/.
 A GET /some/path serves <fixtures>/some/path.json; anything else is the
-GitHub-shaped 404. Started by run.py for scenarios tagged mock=1.
-
-  mock_provider.py <fixtures-dir> --ready-file PATH --mode MODE
+GitHub-shaped 404. Hosted by run.py for scenarios with mock fixtures.
 """
-import argparse
+from contextlib import contextmanager
 import http.server
 import json
 import socket
 import socketserver
 import ssl
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -182,21 +180,25 @@ class FixtureConnection(socketserver.BaseRequestHandler):
         return authority in allowed
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("fixtures", type=Path)
-    parser.add_argument("--ready-file", type=Path, required=True)
-    parser.add_argument("--mode", choices=("1", "fanout-error", "fanout-empty"), required=True)
-    args = parser.parse_args()
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(TLS / "cert.pem", TLS / "key.pem")
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureConnection) as srv:
-        srv.tls, srv.fixtures, srv.mode = ctx, args.fixtures.resolve(), args.mode
-        ready = args.ready_file.with_suffix(".tmp")
-        ready.write_text(str(srv.server_port))
-        ready.replace(args.ready_file)
-        srv.serve_forever()
+@contextmanager
+def serve_mock(fixtures: Path, mode: str):
+    """Bind the fixture socket before the scenario starts its CLI process."""
+    if mode not in ("1", "fanout-error", "fanout-empty"):
+        raise ValueError(f"unknown mock mode for {fixtures.name}: {mode}")
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(TLS / "cert.pem", TLS / "key.pem")
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureConnection)
+    except OSError as exc:
+        raise RuntimeError(f"could not start HTTPS mock for {fixtures.name}: {exc}") from exc
 
-
-if __name__ == "__main__":
-    main()
+    with server:
+        server.tls, server.fixtures, server.mode = ctx, fixtures.resolve(), mode
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02},
+                                  daemon=True)
+        worker.start()
+        try:
+            yield f"127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join()
